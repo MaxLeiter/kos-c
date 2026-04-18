@@ -1,0 +1,14 @@
+XL4
+H 1 areas 2 global symbols
+M rt_ashlhi3
+S .__.ABS. Def00000000
+A _CODE size B flags 0 addr 0
+S ___ashlhi3 Def00000000
+T 00 00 00 00
+R 00 00 00 00
+T 00 00 00 00 60 69 7B E6 0F C8
+R 00 00 00 00
+T 06 00 00 00
+R 00 00 00 00
+T 06 00 00 00 29 3D 20 FC C9
+R 00 00 00 00

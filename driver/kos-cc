@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# kos-cc — C → Z80 (KnightOS) driver.
+#
+# Pipeline: clang -> llc -> kos-peep -> sdasz80 -> sdldz80 -> makebin
+#
+# Environment variables (with defaults pointing at in-tree artifacts):
+#   KOS_C_ROOT  — project root (default: script's ../)
+#   KOS_LLVM    — dir with clang/llc binaries (default: $KOS_C_ROOT/third_party/llvm-project/build/bin)
+#   KOS_PEEP    — kos-peep binary (default: $KOS_C_ROOT/kos-peep/build/kos-peep)
+#   KOS_STDLIB  — KOS stdlib root (default: $KOS_C_ROOT/stdlib)
+#   KOS_AS      — z80 assembler (default: sdasz80 from PATH)
+#   KOS_LD      — z80 linker    (default: sdldz80 from PATH)
+#   KOS_MAKEBIN — bin converter (default: makebin from PATH)
+#   KOS_CRT0    — crt0 source   (default: $KOS_C_ROOT/tests/harness/runtime/crt0.s)
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KOS_C_ROOT="${KOS_C_ROOT:-$(cd "${script_dir}/.." && pwd)}"
+KOS_LLVM="${KOS_LLVM:-${KOS_C_ROOT}/third_party/llvm-project/build/bin}"
+KOS_PEEP="${KOS_PEEP:-${KOS_C_ROOT}/kos-peep/build/kos-peep}"
+KOS_STDLIB="${KOS_STDLIB:-${KOS_C_ROOT}/stdlib}"
+KOS_AS="${KOS_AS:-sdasz80}"
+KOS_LD="${KOS_LD:-sdldz80}"
+KOS_MAKEBIN="${KOS_MAKEBIN:-makebin}"
+KOS_CRT0="${KOS_CRT0:-${KOS_C_ROOT}/tests/harness/runtime/crt0.s}"
+KOS_RT_DIR="${KOS_RT_DIR:-${KOS_C_ROOT}/tests/harness/runtime/koscc_rt}"
+KOS_RT_LIB_NAME="${KOS_RT_LIB_NAME:-koscc_rt.lib}"
+
+TARGET_TRIPLE="z80-unknown-knightos-eabi"
+
+usage() {
+  cat <<EOF
+kos-cc — C → Z80 (KnightOS) driver
+
+Usage: kos-cc [options] input.c -o output
+
+Options:
+  -o <out>        output path (required)
+  -c              compile only — stop at .rel object
+  -S              stop at assembly (post-peephole)
+  -O{0,1,2,s}     optimization level (default: O0)
+  -I <dir>        additional include path
+  -D <macro>      define preprocessor macro
+  -U <macro>      undefine preprocessor macro
+  --no-peephole   skip kos-peep
+  --no-crt0       do not link crt0 (only meaningful at link step)
+  --keep-temps    keep intermediate files
+  -v              verbose — print each command before running
+  -h, --help      this help
+EOF
+}
+
+verbose=0
+keep_temps=0
+opt_level="0"
+stop_at_asm=0
+stop_at_obj=0
+no_peephole=0
+no_crt0=0
+output=""
+inputs=()
+clang_extra=()
+ld_extra=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -v)        verbose=1; shift ;;
+    -c)        stop_at_obj=1; shift ;;
+    -S)        stop_at_asm=1; shift ;;
+    --no-peephole) no_peephole=1; shift ;;
+    --no-crt0) no_crt0=1; shift ;;
+    --keep-temps) keep_temps=1; shift ;;
+    -o)        output="$2"; shift 2 ;;
+    -O0|-O1|-O2|-Os) opt_level="${1#-O}"; shift ;;
+    -I)        clang_extra+=("-I" "$2"); shift 2 ;;
+    -I*)       clang_extra+=("$1"); shift ;;
+    -D)        clang_extra+=("-D" "$2"); shift 2 ;;
+    -D*)       clang_extra+=("$1"); shift ;;
+    -U)        clang_extra+=("-U" "$2"); shift 2 ;;
+    -U*)       clang_extra+=("$1"); shift ;;
+    --)        shift; while [[ $# -gt 0 ]]; do inputs+=("$1"); shift; done ;;
+    -*)        echo "kos-cc: unknown option: $1" >&2; exit 2 ;;
+    *)         inputs+=("$1"); shift ;;
+  esac
+done
+
+if [[ -z "${output}" ]]; then
+  echo "kos-cc: -o <output> is required" >&2
+  exit 2
+fi
+if [[ ${#inputs[@]} -eq 0 ]]; then
+  echo "kos-cc: no input files" >&2
+  exit 2
+fi
+if [[ ${#inputs[@]} -gt 1 && ( ${stop_at_asm} -eq 1 || ${stop_at_obj} -eq 1 ) ]]; then
+  echo "kos-cc: -S and -c require a single input" >&2
+  exit 2
+fi
+
+run() {
+  if [[ ${verbose} -eq 1 ]]; then
+    printf '+ %s\n' "$*" >&2
+  fi
+  "$@"
+}
+
+tmpdir="$(mktemp -d -t koscc.XXXXXX)"
+cleanup() {
+  if [[ ${keep_temps} -eq 0 ]]; then
+    rm -rf "${tmpdir}"
+  else
+    echo "kos-cc: temps kept at ${tmpdir}" >&2
+  fi
+}
+trap cleanup EXIT
+
+CLANG="${KOS_LLVM}/clang"
+LLC="${KOS_LLVM}/llc"
+
+if [[ ! -x "${CLANG}" ]]; then
+  echo "kos-cc: clang not found at ${CLANG}" >&2
+  exit 3
+fi
+if [[ ! -x "${LLC}" ]]; then
+  echo "kos-cc: llc not found at ${LLC}" >&2
+  exit 3
+fi
+if [[ ${no_peephole} -eq 0 && ! -x "${KOS_PEEP}" ]]; then
+  echo "kos-cc: kos-peep not found at ${KOS_PEEP} (use --no-peephole to bypass)" >&2
+  exit 3
+fi
+
+# Per-input: .c -> .ll -> .s -> .peep.s -> .rel
+declare -a rel_files=()
+
+for src in "${inputs[@]}"; do
+  base="$(basename "${src}")"
+  stem="${base%.*}"
+  asm="${tmpdir}/${stem}.s"
+  peep="${tmpdir}/${stem}.peep.s"
+  rel="${tmpdir}/${stem}.rel"
+
+  # 1+2. clang -> bitcode (stdout) | llc -> .s. Bitcode over a pipe
+  # avoids writing a textual .ll then re-parsing it — both halves of
+  # the roundtrip matter at -O0 where compile time dominates.
+  if [[ ${verbose} -eq 1 ]]; then
+    printf '+ %s -emit-llvm -c -o - %s | %s -march=z80 -O=%s -filetype=asm -o %s\n' \
+      "${CLANG}" "${src}" "${LLC}" "${opt_level/s/2}" "${asm}" >&2
+  fi
+  set -o pipefail
+  "${CLANG}" \
+    --target="${TARGET_TRIPLE}" \
+    -nostdinc \
+    -isystem "${KOS_STDLIB}/include" \
+    "${clang_extra[@]}" \
+    "-O${opt_level}" \
+    -emit-llvm -c -o - "${src}" \
+  | "${LLC}" \
+    -march=z80 \
+    "-O=${opt_level/s/2}" \
+    -filetype=asm \
+    -o "${asm}" \
+    -
+
+  # 3. kos-peep — skipped at -O0 unless explicitly forced. The
+  # peephole's wins are small at -O0 and the development loop cost
+  # (extra process + file I/O) is not. -Os / -O1 / -O2 always run it
+  # unless --no-peephole was passed.
+  peep_raw="${tmpdir}/${stem}.peep.raw.s"
+  if [[ ${no_peephole} -eq 1 || "${opt_level}" = "0" ]]; then
+    cp "${asm}" "${peep_raw}"
+  else
+    if [[ ${verbose} -eq 1 ]]; then
+      printf '+ %s < %s > %s\n' "${KOS_PEEP}" "${asm}" "${peep_raw}" >&2
+    fi
+    "${KOS_PEEP}" < "${asm}" > "${peep_raw}"
+  fi
+
+  # 3b. asxxxx post-processing:
+  #   - strip `.function` directives (kos-peep's segmentation markers —
+  #     sdasz80 rejects them as unknown mnemonics).
+  #   - inject `.globl` for every external symbol referenced via
+  #     `call SYM` that isn't defined locally. LLVM's AsmPrinter emits
+  #     `.globl` only for defined globals; sdasz80 requires explicit
+  #     externs for call targets (matches KCC's asm shape).
+  python3 - "${peep_raw}" "${peep}" <<'PYEOF'
+import sys, re
+src, dst = sys.argv[1:3]
+with open(src) as f: text = f.read()
+defined = set(m.group(1) for m in re.finditer(r'^([A-Za-z_][A-Za-z0-9_]*):\s*$',
+                                              text, re.MULTILINE))
+declared = set(m.group(1) for m in re.finditer(r'^\s*\.globl\s+([A-Za-z_][A-Za-z0-9_]*)',
+                                               text, re.MULTILINE))
+called = set(m.group(1) for m in re.finditer(r'^\s*(?:call|jp|jr)\s+(?:nz,|z,|nc,|c,|po,|pe,|p,|m,)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*$',
+                                             text, re.MULTILINE))
+register_names = {
+    'a', 'b', 'c', 'd', 'e', 'h', 'l',
+    'af', 'bc', 'de', 'hl', 'ix', 'iy', 'sp',
+}
+externs = sorted(sym for sym in (called - defined - declared)
+                 if sym.lower() not in register_names)
+# Drop `.function` lines; inject extern `.globl`s after `.optsdcc`.
+lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith('.function')]
+
+# LLVM uses Z80MCAsmInfo.ZeroDirective = `.ds`, which is appropriate for
+# RAM reservations (`_DATA`, `_INITIALIZED`) but wrong for ROM sections
+# like `_CODE`: there we need literal zero bytes, not "skip N bytes".
+# Rewrite `.ds N` into `.db 0, ...` whenever it appears in a ROM-backed
+# area so empty string literals and zero padding materialize correctly.
+rom_sections = {
+    '_CODE', '_INITIALIZER', '_GSINIT', '_GSFINAL', '_HOME', '_HEADER0',
+}
+area_re = re.compile(r'^\s*\.area\s+([A-Za-z0-9_.$]+)\s*$')
+ds_re = re.compile(r'^(\s*)\.ds\s+([0-9]+)\s*(?:;.*)?$')
+rewritten = []
+current_area = None
+for ln in lines:
+    m = area_re.match(ln)
+    if m:
+        current_area = m.group(1)
+        rewritten.append(ln)
+        continue
+    m = ds_re.match(ln)
+    if m and current_area in rom_sections:
+        indent, count_s = m.groups()
+        count = int(count_s)
+        if count <= 0:
+            continue
+        zeros = ', '.join('0x00' for _ in range(count))
+        rewritten.append(f'{indent}.db\t{zeros}')
+        continue
+    rewritten.append(ln)
+lines = rewritten
+
+# Drop `jr LABEL` (and `jp LABEL` — unconditional only) lines that
+# immediately precede `LABEL:`. LLVM's BranchFolderPass would do this
+# at -O1+, but we run kos-cc at -O0 by default, so the four-deep
+# `jr LBB0_1 / LBB0_1: jr LBB0_2 / ...` chains the asm-printer leaves
+# behind never get coalesced. Iterate to a fixpoint so a chain of
+# successive fall-throughs collapses in one pass.
+jmp_re = re.compile(r'^\s*(?:jr|jp)\s+([A-Za-z_.$][\w.$]*)\s*$')
+lbl_re = re.compile(r'^([A-Za-z_.$][\w.$]*):\s*(?:;.*)?$')
+def _strip_dead_branches(ls):
+    changed = True
+    while changed:
+        changed = False
+        out = []
+        i = 0
+        while i < len(ls):
+            m = jmp_re.match(ls[i])
+            if m:
+                # Skip over any blank/comment lines to find the next
+                # non-trivial line; if that line is `<target>:`, drop
+                # the branch.
+                j = i + 1
+                while j < len(ls) and (not ls[j].strip()
+                                       or ls[j].lstrip().startswith(';')):
+                    j += 1
+                if j < len(ls):
+                    lm = lbl_re.match(ls[j])
+                    if lm and lm.group(1) == m.group(1):
+                        # Drop the branch; keep any blanks/comments.
+                        out.extend(ls[i+1:j+1])
+                        i = j + 1
+                        changed = True
+                        continue
+            out.append(ls[i])
+            i += 1
+        ls = out
+    return ls
+lines = _strip_dead_branches(lines)
+
+out, injected = [], False
+for ln in lines:
+    out.append(ln)
+    if not injected and ln.lstrip().startswith('.optsdcc'):
+        for sym in externs: out.append(f'\t.globl\t{sym}')
+        injected = True
+if not injected:
+    for sym in externs: out.insert(0, f'\t.globl\t{sym}')
+with open(dst, 'w') as f:
+    f.write('\n'.join(out))
+    if not out or not out[-1].endswith('\n'): f.write('\n')
+PYEOF
+
+  # If -S, copy out post-peephole asm and exit after first file.
+  if [[ ${stop_at_asm} -eq 1 ]]; then
+    cp "${peep}" "${output}"
+    exit 0
+  fi
+
+  # 4. sdasz80: .s -> .rel
+  # sdasz80 writes output next to the input (same stem). We let it write
+  # into tmpdir and then either move (for -c) or collect for linking.
+  run "${KOS_AS}" -o "${rel}" "${peep}"
+
+  rel_files+=("${rel}")
+done
+
+if [[ ${stop_at_obj} -eq 1 ]]; then
+  cp "${rel_files[0]}" "${output}"
+  exit 0
+fi
+
+# 5. Link + makebin: produce .ihx then flat binary.
+link_dir="${tmpdir}/link"
+mkdir -p "${link_dir}"
+
+crt_rel=""
+if [[ ${no_crt0} -eq 0 ]]; then
+  if [[ ! -f "${KOS_CRT0}" ]]; then
+    echo "kos-cc: crt0 source not found at ${KOS_CRT0} (use --no-crt0 to skip)" >&2
+    exit 3
+  fi
+  crt_rel="${link_dir}/crt0.rel"
+  run "${KOS_AS}" -o "${crt_rel}" "${KOS_CRT0}"
+fi
+
+ihx="${link_dir}/out.ihx"
+
+# sdldz80 flags: -n (no warnings), -i (Intel hex output), -m (map file),
+# -- (terminate options), output, inputs.
+# We use -n -i (ihx output).
+rt_args=()
+if [[ -f "${KOS_RT_DIR}/${KOS_RT_LIB_NAME}" ]]; then
+  rt_args+=("-k" "${KOS_RT_DIR}" "-l" "${KOS_RT_LIB_NAME}")
+fi
+
+if [[ -n "${crt_rel}" ]]; then
+  run "${KOS_LD}" -n -i "${ihx}" "${rt_args[@]}" "${crt_rel}" "${rel_files[@]}"
+else
+  run "${KOS_LD}" -n -i "${ihx}" "${rt_args[@]}" "${rel_files[@]}"
+fi
+
+# 6. makebin: .ihx -> flat .bin
+# -s 65536 sets binary size; KOS apps are flat 64K image.
+run "${KOS_MAKEBIN}" -s 65536 "${ihx}" "${output}"
+
+if [[ ${verbose} -eq 1 ]]; then
+  printf 'kos-cc: wrote %s\n' "${output}" >&2
+fi

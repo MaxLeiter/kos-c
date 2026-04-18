@@ -1,0 +1,10 @@
+[submodule "third_party/llvm-project"]
+	path = third_party/llvm-project
+	url = https://github.com/MaxLeiter/llvm-project.git
+	branch = kos-z80-backend
+	shallow = true
+	# Pinned base: llvmorg-21.1.8 (commit 2078da43e2), plus the kos Z80
+	# target stub on top. Upstream LLVM lives at
+	# https://github.com/llvm/llvm-project — add it as a second remote
+	# locally if you want to pull new LLVM tags. Bump flow in
+	# docs/build-llvm.md §2.

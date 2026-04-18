@@ -1,0 +1,16 @@
+# Upstream LLVM tree is huge; tracked via submodule, not file-by-file.
+third_party/llvm-project/build/
+
+# Local build artifacts.
+build/
+*.o
+*.a
+
+# Editor scratch.
+.DS_Store
+*.swp
+
+# Ad-hoc diff-harness / probe output; regenerated on each run.
+/probe*.asm
+/test-output*.txt
+/scripts/test-output*.txt

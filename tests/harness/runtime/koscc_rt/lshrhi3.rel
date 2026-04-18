@@ -1,0 +1,14 @@
+XL4
+H 1 areas 2 global symbols
+M rt_lshrhi3
+S .__.ABS. Def00000000
+A _CODE size E flags 0 addr 0
+S ___lshrhi3 Def00000000
+T 00 00 00 00
+R 00 00 00 00
+T 00 00 00 00 60 69 7B E6 0F C8
+R 00 00 00 00
+T 06 00 00 00
+R 00 00 00 00
+T 06 00 00 00 CB 3C CB 1D 3D 20 F9 C9
+R 00 00 00 00

@@ -1,0 +1,23 @@
+kos-c is a multi-component project. Each component carries its own license
+header; the overall binary distribution is effectively GPL-2.0 because
+`kos-peep` is derived from SDCC/KCC.
+
+Per-component licenses:
+
+- kos-peep/                 GPL-2.0-or-later (derived from SDCC/KCC)
+- llvm-z80/                 Apache-2.0 WITH LLVM-exception
+- driver/                   Apache-2.0 WITH LLVM-exception
+- stdlib/                   Apache-2.0 WITH LLVM-exception  (headers that
+                            get #included into user code; permissive so
+                            user binaries are unencumbered)
+- tests/                    Apache-2.0 WITH LLVM-exception
+- scripts/, docs/, Makefile 0BSD
+
+The full GPL-2.0 text is at kos-peep/LICENSE. The Apache-2.0-WITH-LLVM-exception
+text is at https://foundation.llvm.org/relicensing/LICENSE.txt.
+
+When you ship a built `kos-cc` that invokes `kos-peep` as a subprocess, the two
+communicate via pipes and are separate programs — kos-peep stays GPL, the rest
+stays permissive. When you link them, the combined binary is GPL-2.0.
+
+This file is 0BSD.
