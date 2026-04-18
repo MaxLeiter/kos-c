@@ -126,7 +126,12 @@ bool Z80DAGToDAGISel::SelectAddrIdx(SDValue N, SDValue &Base, SDValue &Disp) {
     return true;
   }
 
-  // (add base, imm)
+  // (add FI, imm) — only frame-index-based adds reach this selector. A
+  // non-FI (add GPR16, imm) is NOT a valid IX+d / IY+d candidate here:
+  // the LHS would be a general GPR16 vreg that can't be coerced into an
+  // IDX16 physreg at RA time (IX/IY aren't in GPR16), and using that
+  // shape leaks into SelectAddrHL as "general pointer+const" — let
+  // SelectAddrHL handle it by materializing the computed address in HL.
   if (N.getOpcode() == ISD::ADD) {
     SDValue LHS = N.getOperand(0);
     SDValue RHS = N.getOperand(1);
@@ -142,11 +147,7 @@ bool Z80DAGToDAGISel::SelectAddrIdx(SDValue N, SDValue &Base, SDValue &Disp) {
       Disp = CurDAG->getTargetConstant(Off, DL, MVT::i8);
       return true;
     }
-
-    // Otherwise LHS is an IDX16-class register (IX/IY). Pass through.
-    Base = LHS;
-    Disp = CurDAG->getTargetConstant(Off, DL, MVT::i8);
-    return true;
+    return false;
   }
 
   return false;
@@ -155,11 +156,13 @@ bool Z80DAGToDAGISel::SelectAddrIdx(SDValue N, SDValue &Base, SDValue &Disp) {
 // Plain (HL). Accept any pointer-typed SDValue; the register coalescer
 // constrains it into HL via the PtrHL class on the consuming instruction.
 bool Z80DAGToDAGISel::SelectAddrHL(SDValue N, SDValue &Base) {
-  // Reject frame indices and add-with-imm (those belong to AddrIdx) so
-  // the selector prefers the richer addressing mode when applicable.
+  // Reject frame indices — those belong to AddrIdx (IX+d form).
+  // ADDs are accepted: SelectAddrIdx rejects non-FI (add GPR16, imm), so
+  // by the time the tablegen matcher reaches addr_hl the add is known to
+  // be a general pointer arithmetic result; passing it through as Base
+  // forces the computed address into HL via the PtrHL class on LD8rHL /
+  // LD8HLr, and the coalescer threads it up.
   if (isa<FrameIndexSDNode>(N))
-    return false;
-  if (N.getOpcode() == ISD::ADD)
     return false;
 
   Base = N;
@@ -366,7 +369,7 @@ bool Z80DAGToDAGISel::SelectI16BinOp(SDNode *N) {
   if (Opc == ISD::SUB) {
     // Low half: SUB A, b_lo  ->  produces Lo + Glue (F).
     SDVTList SubVTs = CurDAG->getVTList(MVT::i8, MVT::Glue);
-    SDNode *SubLo = CurDAG->getMachineNode(Z80::SUB8rr, DL, SubVTs,
+    SDNode *SubLo = CurDAG->getMachineNode(Z80::SUB8pseudo, DL, SubVTs,
                                            {ALo, BLo});
     SDValue Lo = SDValue(SubLo, 0);
     SDValue Glue = SDValue(SubLo, 1);
@@ -374,7 +377,7 @@ bool Z80DAGToDAGISel::SelectI16BinOp(SDNode *N) {
     // High half: SBC A, b_hi  ->  consumes F via glue, produces Hi
     // and a fresh F (which we discard — no further consumer).
     SDVTList SbcVTs = CurDAG->getVTList(MVT::i8, MVT::Glue);
-    SDNode *SbcHi = CurDAG->getMachineNode(Z80::SBC8rr, DL, SbcVTs,
+    SDNode *SbcHi = CurDAG->getMachineNode(Z80::SBC8pseudo, DL, SbcVTs,
                                            {AHi, BHi, Glue});
     SDValue Hi = SDValue(SbcHi, 0);
 
@@ -385,14 +388,21 @@ bool Z80DAGToDAGISel::SelectI16BinOp(SDNode *N) {
   }
 
   // AND / OR / XOR — independent halves, no flag dependency between them.
-  // Emit target-opcode 8-bit ALU instructions directly. We pick the
-  // rr-form. The register allocator satisfies the ACC8 / GPR8 operand-
-  // class constraints via coalescer copies through A.
+  // Emit the GPR8-operand pseudo form. The pseudo expands post-RA into
+  // `ld a, src1 ; <op> a, src2 ; ld dst, a`, with redundant ld's removed
+  // by the post-RA peephole (machine-cp / LD8rr elim).
+  //
+  // Using the pseudo (rather than XOR8rr with ACC8 operands directly)
+  // keeps the accumulator value in the GPR8 class between chained bit-
+  // ops — otherwise the tied ACC8 constraint pins each chain's
+  // accumulator to A for its whole lifetime, and on i32 XOR/AND/OR the
+  // two parallel byte-lane accumulators both need A simultaneously,
+  // which is unsatisfiable (ACC8 = {A}).
   unsigned MachineOpc;
   switch (Opc) {
-  case ISD::AND: MachineOpc = Z80::AND8rr; break;
-  case ISD::OR:  MachineOpc = Z80::OR8rr; break;
-  case ISD::XOR: MachineOpc = Z80::XOR8rr; break;
+  case ISD::AND: MachineOpc = Z80::AND8pseudo; break;
+  case ISD::OR:  MachineOpc = Z80::OR8pseudo;  break;
+  case ISD::XOR: MachineOpc = Z80::XOR8pseudo; break;
   default: llvm_unreachable("unexpected opc");
   }
 
@@ -655,8 +665,16 @@ void Z80DAGToDAGISel::Select(SDNode *N) {
                              SDValue());
     SDValue InGlue = InChain.getValue(1);
 
+    // x + x shape: see ADD16_FLAG / ADC16 case below for the operand-
+    // aliasing-with-implicit-HL rationale. SHL16_1pseudo = `add hl, hl`.
+    unsigned AddOpc = (LHS == RHS) ? Z80::SHL16_1pseudo : Z80::ADD_HL_rr;
+    SmallVector<SDValue, 2> AddOps;
+    if (AddOpc == Z80::ADD_HL_rr)
+      AddOps.push_back(RHS);
+    AddOps.push_back(InGlue);
+
     SDNode *Add = CurDAG->getMachineNode(
-        Z80::ADD_HL_rr, DL, MVT::Glue, ArrayRef<SDValue>{RHS, InGlue});
+        AddOpc, DL, MVT::Glue, AddOps);
     SDValue AddGlue = SDValue(Add, 0);
 
     SDValue Out = CurDAG->getCopyFromReg(InChain, DL, Z80::HL, MVT::i16,
@@ -674,10 +692,6 @@ void Z80DAGToDAGISel::Select(SDNode *N) {
     // produce a glue output for the next hop. ADC16 / SBC16 additionally
     // consume a glue input (F.C from the preceding op).
     unsigned Opc = N->getOpcode();
-    unsigned MIOpc = Opc == Z80ISD::ADD16_FLAG ? Z80::ADD_HL_rr
-                   : Opc == Z80ISD::SUB16_FLAG ? Z80::SUB16pseudo
-                   : Opc == Z80ISD::ADC16      ? Z80::ADC_HL_rr
-                                               : Z80::SBC_HL_rr;
     bool HasGlueIn = (Opc == Z80ISD::ADC16 || Opc == Z80ISD::SBC16);
 
     SDLoc DL(N);
@@ -685,6 +699,40 @@ void Z80DAGToDAGISel::Select(SDNode *N) {
     SDValue RHS = N->getOperand(1);
     SDValue GlueIn =
         HasGlueIn ? N->getOperand(N->getNumOperands() - 1) : SDValue();
+
+    // hl = hl + hl / hl = hl + hl + C shape: when LHS and RHS are the same
+    // SDValue, a GPR16:$src2 operand on ADD_HL_rr / ADC_HL_rr would pin
+    // that vreg to HL (the only class that overlaps the implicit $hl), and
+    // the RA sees two HL-constrained operands colliding on one register.
+    // Emit the operand-free `add hl, hl` / `adc hl, hl` pseudo instead —
+    // HL is read and written purely through the implicit physreg path.
+    // SUB16/SBC16 are never emitted with LHS == RHS (they'd constant-fold
+    // to 0 / -C earlier), so this shortcut is only for the ADD family.
+    if (LHS == RHS &&
+        (Opc == Z80ISD::ADD16_FLAG || Opc == Z80ISD::ADC16)) {
+      SDValue InChain =
+          CurDAG->getCopyToReg(CurDAG->getEntryNode(), DL, Z80::HL, LHS,
+                               GlueIn);
+      SDValue CopyGlue = InChain.getValue(1);
+
+      unsigned PseudoOpc =
+          Opc == Z80ISD::ADD16_FLAG ? Z80::SHL16_1pseudo : Z80::ADC16_HL_HL;
+      SDNode *Op = CurDAG->getMachineNode(
+          PseudoOpc, DL, MVT::Glue, ArrayRef<SDValue>{CopyGlue});
+      SDValue OpGlue = SDValue(Op, 0);
+
+      SDValue Out = CurDAG->getCopyFromReg(InChain, DL, Z80::HL, MVT::i16,
+                                           OpGlue);
+      ReplaceUses(SDValue(N, 0), Out);
+      ReplaceUses(SDValue(N, 1), Out.getValue(2));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+
+    unsigned MIOpc = Opc == Z80ISD::ADD16_FLAG ? Z80::ADD_HL_rr
+                   : Opc == Z80ISD::SUB16_FLAG ? Z80::SUB16pseudo
+                   : Opc == Z80ISD::ADC16      ? Z80::ADC_HL_rr
+                                               : Z80::SBC_HL_rr;
 
     SDValue InChain =
         CurDAG->getCopyToReg(CurDAG->getEntryNode(), DL, Z80::HL, LHS, GlueIn);

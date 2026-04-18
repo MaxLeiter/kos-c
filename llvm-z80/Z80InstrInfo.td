@@ -486,6 +486,18 @@ def SRA16_1pseudo : Z80Pseudo<(outs), (ins),
 }
 }
 
+// `adc hl, hl` — i32 shift-by-1 of the high half (hi = hi + hi + C). This
+// is the upper companion to SHL16_1pseudo: LowerI32AddSub produces
+// ADD16_FLAG(lo,lo) + ADC16(hi,hi,carry), and when both operands are the
+// same vreg the ADD_HL_rr / ADC_HL_rr forms collide with themselves at RA
+// (explicit $src2:GPR16 + implicit $hl both want HL). This pseudo is
+// operand-free: it reads/writes $hl implicitly and threads the carry via F.
+let Defs = [HL, F], Uses = [HL, F], isCodeGenOnly = 1 in
+def ADC16_HL_HL : Z80Pseudo<(outs), (ins), "adc\thl, hl", []> {
+  let Prefix = PrefixED;
+  let Size = 2;
+}
+
 // INC rp / DEC rp — 1 byte each. Flag-preserving (unique among 16-bit
 // ops — critical for peep rules that chain INC HL with no flag clobber).
 let Constraints = "$dst = $src" in {
@@ -537,6 +549,69 @@ defm SUB : BinALU8<"sub", sub>;
 defm AND : BinALU8<"and", and>;
 defm OR  : BinALU8<"or",  or>;
 defm XOR : BinALU8<"xor", xor>;
+
+// GPR8-operand pseudo forms for AND / OR / XOR. The hardware
+// AND8rr/OR8rr/XOR8rr are tied to ACC8 — both source-1 and dest must be
+// A. When the selector expands an i16 AND/OR/XOR to two 8-bit ops across
+// sub_hi / sub_lo halves, using the ACC8 form directly pins each byte-
+// lane accumulator to A for its whole lifetime. Chained i32 bitops then
+// keep two parallel ACC8 vregs live simultaneously, which is
+// unsatisfiable (ACC8 = {A}, one register).
+//
+// These pseudos take GPR8 operands with no tied constraint, so the
+// allocator is free to place $src1, $src2, and $dst in any 8-bit
+// register. They expand after regalloc to the hardware form with
+// explicit `ld a, src1 ; <op> a, src2 ; ld dst, a` bracketing; post-RA
+// machine-cp and LD8rr elimination drop the redundant LD's whenever any
+// of src1 / dst already landed in A.
+// $src2 is constrained to GPR8noA: if it were allowed in A, the leading
+// `ld a, $src1` would overwrite the value we're about to read as the
+// op's second operand. $src1 and $dst can freely land in any GPR8; if
+// they happen to land in A, the resulting `ld a, a` is a harmless 1-byte
+// self-move that kos-peep's self-move rule strips (see
+// kos-peep/rules/peeph-z80.def).
+let isPseudo = 1, isCodeGenOnly = 1, Defs = [A, F] in {
+  def AND8pseudo : Z80Pseudo<(outs GPR8:$dst),
+                             (ins GPR8:$src1, GPR8noA:$src2),
+                             "ld\ta, $src1\n\tand\ta, $src2\n\tld\t$dst, a",
+                             [(set GPR8:$dst,
+                                   (and GPR8:$src1, GPR8noA:$src2))]> {
+    let Size = 3;
+  }
+  def OR8pseudo  : Z80Pseudo<(outs GPR8:$dst),
+                             (ins GPR8:$src1, GPR8noA:$src2),
+                             "ld\ta, $src1\n\tor\ta, $src2\n\tld\t$dst, a",
+                             [(set GPR8:$dst,
+                                   (or GPR8:$src1, GPR8noA:$src2))]> {
+    let Size = 3;
+  }
+  def XOR8pseudo : Z80Pseudo<(outs GPR8:$dst),
+                             (ins GPR8:$src1, GPR8noA:$src2),
+                             "ld\ta, $src1\n\txor\ta, $src2\n\tld\t$dst, a",
+                             [(set GPR8:$dst,
+                                   (xor GPR8:$src1, GPR8noA:$src2))]> {
+    let Size = 3;
+  }
+  // No DAG pattern: used only by SelectI16BinOp(SUB) to break the ACC8
+  // chain across i16/i32 SUB lowering. `ld a, src1` / `ld dst, a` don't
+  // touch F, so F.C from a preceding SUB/SBC threads through intact.
+  def SUB8pseudo : Z80Pseudo<(outs GPR8:$dst),
+                             (ins GPR8:$src1, GPR8noA:$src2),
+                             "ld\ta, $src1\n\tsub\ta, $src2\n\tld\t$dst, a",
+                             []> {
+    let Size = 3;
+  }
+}
+// SBC8pseudo additionally reads F (carry-in), so it needs Uses = [F]
+// on top of the Defs = [A, F] from above.
+let isPseudo = 1, isCodeGenOnly = 1, Defs = [A, F], Uses = [F] in {
+  def SBC8pseudo : Z80Pseudo<(outs GPR8:$dst),
+                             (ins GPR8:$src1, GPR8noA:$src2),
+                             "ld\ta, $src1\n\tsbc\ta, $src2\n\tld\t$dst, a",
+                             []> {
+    let Size = 3;
+  }
+}
 
 // ADC / SBC A,r — need F as input (carry-in). No direct DAG pattern;
 // used by i16 custom lowering and by post-subc glue.
